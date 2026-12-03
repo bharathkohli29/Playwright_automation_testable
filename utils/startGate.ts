@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'child_process';
 import * as fs from 'fs';
+import { finish } from './exitClean';
 import * as path from 'path';
 import * as dotenv from 'dotenv';
 import { eksSignedIn } from './eksLogin';
@@ -50,5 +51,5 @@ if (require.main === module) (async () => {
   // signed in, but is this PC's IP on the cluster allow-list? When not, the IP is shown here (and as a popup) with the text to send to the cluster admin
   try { if (eksAutoEnabled() && eksSignedIn()) await announceIfBlocked(console.log); } catch { /* the check is optional */ }
   try { const ok = prepareCode((m) => console.log(`  ${m}`)); console.log(`${ok ? GREEN : YELLOW} platform code ${ok ? 'ready: the reports show where each error is raised' : 'not available: the reports are written without the code section'}`); } catch (e) { console.log(`${YELLOW} platform code skipped (${e instanceof Error ? e.message : String(e)})`); }
-  process.exit(0);
+  finish(0);
 })();

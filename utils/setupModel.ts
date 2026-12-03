@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import { finish } from './exitClean';
 import * as path from 'path';
 import { spawn, spawnSync } from 'child_process';
 import './env'; // loads .env
@@ -119,6 +120,6 @@ if (require.main === module) {
     try { r = await setupRcaModel(); } catch (e) { r = { ready: false, lines: [] }; console.log(`  ${MARK.fail} setup stopped: ${e instanceof Error ? e.message : e}`); }
     const hasFail = r.lines.some((l) => l.level === 'fail');
     console.log(r.ready ? `\n  ${G}✔ RCA model ready: starting the run${X}\n` : hasFail ? `\n  ${Y}⚠ RCA model not ready (see above): the run starts anyway and the RCA Report uses the rule-written text${X}\n` : `\n  ${D}RCA setup skipped: starting the run${X}\n`);
-    process.exit(0); // never stops what comes next
+    finish(0); // never stops what comes next
   })();
 }

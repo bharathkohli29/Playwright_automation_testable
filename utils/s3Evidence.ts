@@ -11,6 +11,7 @@ import { validateCSharp, csSummaryLine } from './csValidate';
 import { validateJava, javaSummaryLine } from './javaValidate';
 import { validateTypeScript, tsSummaryLine } from './tsValidate';
 import { analyseFile, detectLanguages, verdict, Verdict } from './s3Check';
+import { mapLimit, s3Concurrency } from './pool';
 
 function branchLanguages(bd: string): { languages: Language[]; source: string; ignored: string[] } {
   if (process.env.LANGUAGE) return { ...parseLanguages(process.env.LANGUAGE.split(',')), source: 'LANGUAGE env' };
@@ -49,24 +50,27 @@ export async function checkBranchS3(bd: string, s3: S3Reader = new S3Reader(), r
 
   // every tool folder that really exists for this run (so wrong / guessed folder names can be corrected)
   const top = await s3.list(base);
+  const conc = s3Concurrency(); // S3 calls run in parallel (S3_CONCURRENCY, default 16); results keep the same order as one-by-one
   const inventory: Record<string, string[]> = {};
-  for (const f of top.folders) { const w = await s3.walk(f); inventory[f.slice(base.length)] = w.files.map((k) => k.slice(f.length)); }
+  const walkedTop = await mapLimit(top.folders, conc, (f) => s3.walk(f));
+  top.folders.forEach((f, i) => { inventory[f.slice(base.length)] = walkedTop[i].files.map((k) => k.slice(f.length)); });
   fs.writeFileSync(path.join(bd, 's3-folders.json'), JSON.stringify(inventory, null, 2));
-  // short excerpt of every json / xml in the run (s3-files.json) — to review what each tool really wrote
-  const heads: Record<string, string> = {};
-  let nHeads = 0; let headFails = 0;
-  for (const [folder, files] of Object.entries(inventory)) {
-    for (const f of files) {
-      if (!/\.(json|xml|txt)$/i.test(f) || nHeads >= 200) continue;
-      try { heads[`${folder}${f}`] = await s3.readHead(`${base}${folder}${f}`); nHeads++; }
-      catch (e: any) {
-        headFails++;
-        if (headFails <= 2) console.log(`  S3 read problem (${folder}${f}): ${e?.name || ''} ${String(e?.message || e).slice(0, 140)}`);
-        if (/ExpiredToken|InvalidToken|InvalidAccessKeyId/i.test(`${e?.name} ${e?.message}`)) throw new Error('AWS keys expired while reading the S3 evidence — copy fresh keys from the AWS portal (QA-S3-Readonly → Access keys) into .env and run the "S3 evidence" test again (S3_FORCE=1 if it was already checked).');
-        if (headFails >= 5) throw new Error(`S3 reads keep failing (${headFails} files) — last: ${String(e?.message || e).slice(0, 140)}`);
-      }
+  // short excerpt of every json / xml in the run (s3-files.json) — to review what each tool really wrote (first 200 such files)
+  const headKeys = Object.entries(inventory).flatMap(([folder, files]) => files.filter((f) => /\.(json|xml|txt)$/i.test(f)).map((f) => `${folder}${f}`)).slice(0, 200);
+  let headFails = 0; let lastHeadError: any = null; let keysExpired = false;
+  const headTexts = await mapLimit(headKeys, conc, async (k) => {
+    try { return await s3.readHead(`${base}${k}`); }
+    catch (e: any) {
+      headFails++; lastHeadError = e;
+      if (/ExpiredToken|InvalidToken|InvalidAccessKeyId/i.test(`${e?.name} ${e?.message}`)) keysExpired = true;
+      if (headFails <= 2) console.log(`  S3 read problem (${k}): ${e?.name || ''} ${String(e?.message || e).slice(0, 140)}`);
+      return undefined;
     }
-  }
+  });
+  if (keysExpired) throw new Error('AWS keys expired while reading the S3 evidence — copy fresh keys from the AWS portal (QA-S3-Readonly → Access keys) into .env and run the "S3 evidence" test again (S3_FORCE=1 if it was already checked).');
+  if (headFails >= 5) throw new Error(`S3 reads keep failing (${headFails} files) — last: ${String(lastHeadError?.message || lastHeadError).slice(0, 140)}`);
+  const heads: Record<string, string> = {};
+  headKeys.forEach((k, i) => { if (headTexts[i] !== undefined) heads[k] = headTexts[i]!; });
   fs.writeFileSync(path.join(bd, 's3-files.json'), JSON.stringify(heads, null, 2));
   console.log(`  Tool folders in S3 (${Object.keys(inventory).length}):`);
   for (const [k, v] of Object.entries(inventory)) console.log(`    ${k}  (${v.length} files)  ${v.slice(0, 4).join(', ')}`);
@@ -81,20 +85,23 @@ export async function checkBranchS3(bd: string, s3: S3Reader = new S3Reader(), r
     for (const tool of candidates) {
       const real = folderByName.get(normName(tool)); // same name as in the tool list, ignoring case, spaces, - and _
       if (!real) continue;
-      const walked = await s3.walk(`${base}${real}/`);
+      // same walk as the inventory above (same folder, same depth/limit), so reuse its file list instead of listing S3 again
+      const inv = inventory[`${real}/`];
+      const walked = inv ? { exists: true, files: inv.map((f) => `${base}${real}/${f}`) } : await s3.walk(`${base}${real}/`);
       if (!walked.exists) continue;
       out.found = tool;
       const jsonKeys = walked.files.filter((k) => /\.(json|xml)$/i.test(k)).slice(0, 50);
       out.otherFiles = walked.files.length - jsonKeys.length;
-      for (const k of jsonKeys) {
+      const read = await mapLimit(jsonKeys, conc, async (k) => {
         try {
           const text = await s3.readText(k);
           const dest = path.join(bd, 's3-evidence', k.slice(base.length));
           fs.mkdirSync(path.dirname(dest), { recursive: true });
           fs.writeFileSync(dest, text);
-          out.jsons.push({ key: k.slice(base.length), ...analyseFile(k, text), langs: detectLanguages(text) });
-        } catch (e) { out.jsons.push({ key: k.slice(base.length), empty: true, note: `could not read: ${e instanceof Error ? e.message : e}`, langs: [] }); }
-      }
+          return { key: k.slice(base.length), ...analyseFile(k, text), langs: detectLanguages(text) };
+        } catch (e) { return { key: k.slice(base.length), empty: true, note: `could not read: ${e instanceof Error ? e.message : e}`, langs: [] as Language[] }; }
+      });
+      out.jsons.push(...read);
       break;
     }
     cache.set(key, out);
@@ -163,16 +170,12 @@ export async function checkBranchS3(bd: string, s3: S3Reader = new S3Reader(), r
   }
   // save an exact copy of EVERY file of EVERY tool folder in the run (any type, no per-folder limit) — mapping to techniques is separate
   let saved = 0; let failed = 0;
-  for (const f of top.folders) {
-    try {
-      const w = await s3.walk(f, 8, 1000);
-      for (const k of w.files) {
-        const dest = path.join(bd, 's3-evidence', k.slice(base.length));
-        if (fs.existsSync(dest)) continue;
-        try { fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.writeFileSync(dest, await s3.readBytes(k)); saved++; } catch { failed++; }
-      }
-    } catch { failed++; }
-  }
+  const fullWalks = await mapLimit(top.folders, conc, async (f) => { try { return (await s3.walk(f, 8, 1000)).files; } catch { failed++; return [] as string[]; } });
+  const missing = fullWalks.flat().filter((k) => !fs.existsSync(path.join(bd, 's3-evidence', k.slice(base.length))));
+  await mapLimit(missing, conc, async (k) => {
+    const dest = path.join(bd, 's3-evidence', k.slice(base.length));
+    try { const bytes = await s3.readBytes(k); fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.writeFileSync(dest, bytes); saved++; } catch { failed++; }
+  });
   console.log(`  Saved ${saved} more file(s) so s3-evidence has every file of the run${failed ? ` (${failed} could not be read)` : ''}`);
   // Python branch: judge every tool against the Python-version matrix and what its file must hold (never fails the run)
   let python: any = null;
