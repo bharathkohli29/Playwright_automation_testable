@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import './env';
-import { s3Root } from './env';
+import { s3RunBase } from './s3Path';
 import type { S3Reader } from './awsS3';
 import { checkBranchS3 } from './s3Evidence';
 import { liveDiagnosis } from './eksRootCause';
@@ -65,7 +65,7 @@ export async function validateFolder(src: string, opts: { repo?: string; runId?:
   const bd = path.join(__dirname, '..', 'results', `validate_${stamp}`, name); fs.mkdirSync(bd, { recursive: true });
   const ids = { run_id: opts.runId || 'local-validation', tenant_id: 'local', project_id: 'local', repository_id: 'local', branch_id: 'local', branch_name: name, commit_sha: 'local' };
   fs.writeFileSync(path.join(bd, 'run-details.json'), JSON.stringify({ ...ids, note: 'validated from a local tool folder, not a platform run' }, null, 2));
-  const base = `${s3Root}${ids.tenant_id}/${ids.project_id}/${ids.repository_id}/${ids.branch_id}/${ids.branch_name}/${ids.commit_sha}/${ids.run_id}/`;
+  const base = s3RunBase(ids);
   process.env.BUG_REPORTS = 'off'; // no screenshots / PDFs / repository access: this is a validation of files
   await checkBranchS3(bd, new LocalReader(root, base) as unknown as S3Reader, opts.repo);
 
